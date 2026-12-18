@@ -201,7 +201,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          releases=$(gh release list --limit 1000 --json tagName,isDraft,publishedAt)
+          if ! releases=$(gh release list --limit 1000 --json tagName,isDraft,publishedAt); then
+            echo "::warning::Skipping cleanup because releases could not be listed"
+            exit 0
+          fi
+          if ! remote_tags=$(git ls-remote --tags --refs origin 'refs/tags/cache-*'); then
+            echo "::warning::Skipping cleanup because remote tags could not be listed"
+            exit 0
+          fi
           mapfile -t retained_tags < <(
             jq -r '
               map(select(.isDraft == false and (.tagName | startswith("cache-")))) |
@@ -210,51 +217,83 @@ jobs:
               .[:2][].tagName
             ' <<< "$releases"
           )
-          declare -A keep=() releases_by_tag=() candidates=()
+          declare -A keep=() releases_by_tag=() remote_tags_by_name=() candidates=()
+          keep["$RELEASE_TAG"]=1
           cleanup_safe=true
           mkdir -p "$RUNNER_TEMP/retained-indexes"
           while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
             releases_by_tag["$tag"]=1
             candidates["$tag"]=1
           done < <(jq -r '.[] | select(.tagName | startswith("cache-")) | .tagName' <<< "$releases")
-          remote_tags=$(git ls-remote --tags --refs origin 'refs/tags/cache-*')
-          while IFS= read -r tag; do
-            [[ -n "$tag" ]] && candidates["${tag##*refs/tags/}"]=1
+          while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            tag="${line##*refs/tags/}"
+            [[ -n "$tag" ]] || continue
+            remote_tags_by_name["$tag"]=1
+            candidates["$tag"]=1
           done <<< "$remote_tags"
           for tag in "${retained_tags[@]}"; do
+            [[ -n "$tag" ]] || continue
             keep["$tag"]=1
             index="$RUNNER_TEMP/retained-indexes/$tag.json"
             if ! gh release download "$tag" --pattern index.json --output "$index"; then
-              echo "Skipping cleanup because $tag/index.json could not be inspected"
+              echo "::warning::Skipping cleanup because $tag/index.json could not be inspected"
+              cleanup_safe=false
+              break
+            fi
+            if ! referenced_tags=$(
+              jq -r '
+                [(.assets // [])[] |
+                  .url? // empty |
+                  split("/releases/download/")[1]? // empty |
+                  split("/")[0]? // empty] |
+                unique[]
+              ' "$index"
+            ); then
+              echo "::warning::Skipping cleanup because $tag/index.json could not be parsed"
               cleanup_safe=false
               break
             fi
             while IFS= read -r referenced_tag; do
               [[ -n "$referenced_tag" ]] && keep["$referenced_tag"]=1
-            done < <(
-              jq -r '.assets[].url | split("/releases/download/")[1] | split("/")[0]' "$index" | sort -u
-            )
+            done <<< "$referenced_tags"
           done
           if [[ "$cleanup_safe" != true ]]; then
             exit 0
           fi
           for tag in "${!candidates[@]}"; do
-            if [[ -z "${keep[$tag]+present}" ]]; then
-              if [[ -n "${releases_by_tag[$tag]+present}" ]]; then
-                gh release delete "$tag" --yes
+            if [[ -n "${keep[$tag]+present}" ]]; then
+              continue
+            fi
+            if [[ -n "${releases_by_tag[$tag]+present}" ]]; then
+              if ! gh release delete "$tag" --yes; then
+                echo "::warning::Failed to delete release $tag; continuing cleanup"
+                continue
               fi
-              status=$(curl --silent --show-error --output "$RUNNER_TEMP/delete-tag-response" \
-                --write-out '%{http_code}' --request DELETE \
-                --header "Authorization: Bearer $GH_TOKEN" \
-                --header 'Accept: application/vnd.github+json' \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/git/refs/tags/$tag")
+            fi
+            if [[ -n "${remote_tags_by_name[$tag]+present}" ]]; then
+              status=$(
+                curl --silent --show-error --output "$RUNNER_TEMP/delete-tag-response" \
+                  --write-out '%{http_code}' --request DELETE \
+                  --header "Authorization: Bearer $GH_TOKEN" \
+                  --header 'Accept: application/vnd.github+json' \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/git/refs/tags/$tag"
+              ) || status="curl-error"
               case "$status" in
                 204) ;;
                 404) echo "Tag $tag was already absent" ;;
+                422)
+                  if grep -qi "Reference does not exist" "$RUNNER_TEMP/delete-tag-response"; then
+                    echo "Tag $tag was already absent"
+                  else
+                    cat "$RUNNER_TEMP/delete-tag-response"
+                    echo "::warning::Failed to delete tag $tag (HTTP $status); continuing cleanup"
+                  fi
+                  ;;
                 *)
-                  cat "$RUNNER_TEMP/delete-tag-response"
-                  echo "Failed to delete tag $tag (HTTP $status)" >&2
-                  exit 1
+                  [[ -f "$RUNNER_TEMP/delete-tag-response" ]] && cat "$RUNNER_TEMP/delete-tag-response"
+                  echo "::warning::Failed to delete tag $tag (HTTP $status); continuing cleanup"
                   ;;
               esac
             fi
