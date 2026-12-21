@@ -15,6 +15,7 @@ concurrency:
 env:
   CACHE_PUBLIC_KEY: nix-cache-1:833kjCWb6yhgpaUIez65hOJBJUZDkns+ybXW/WJMsYI=
   RELEASE_TAG: cache-${{ github.run_id }}
+  NIX_CONFIG: access-tokens = github.com=${{ github.token }}
 
 jobs:
   prepare:
