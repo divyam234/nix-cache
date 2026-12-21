@@ -15,7 +15,9 @@ concurrency:
 env:
   CACHE_PUBLIC_KEY: nix-cache-1:833kjCWb6yhgpaUIez65hOJBJUZDkns+ybXW/WJMsYI=
   RELEASE_TAG: cache-${{ github.run_id }}
-  NIX_CONFIG: access-tokens = github.com=${{ github.token }}
+  NIX_CONFIG: |
+    access-tokens = github.com=${{ github.token }}
+    netrc-file = /home/runner/.netrc
 
 jobs:
   prepare:
@@ -42,6 +44,16 @@ jobs:
           repository: divyam234/dotfiles
           path: dotfiles
           ref: ${{ github.event.client_payload.sha || 'main' }}
+      - name: Configure GitHub credentials for Nix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          install -m 0600 /dev/null "$HOME/.netrc"
+          cat > "$HOME/.netrc" <<EOF
+          machine github.com login x-access-token password $GH_TOKEN
+          machine codeload.github.com login x-access-token password $GH_TOKEN
+          machine api.github.com login x-access-token password $GH_TOKEN
+          EOF
       - uses: DeterminateSystems/nix-installer-action@v23
       - name: Discover configurations and runners
         id: matrix
@@ -93,6 +105,16 @@ jobs:
           repository: divyam234/dotfiles
           path: dotfiles
           ref: ${{ github.event.client_payload.sha || 'main' }}
+      - name: Configure GitHub credentials for Nix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          install -m 0600 /dev/null "$HOME/.netrc"
+          cat > "$HOME/.netrc" <<EOF
+          machine github.com login x-access-token password $GH_TOKEN
+          machine codeload.github.com login x-access-token password $GH_TOKEN
+          machine api.github.com login x-access-token password $GH_TOKEN
+          EOF
       - uses: DeterminateSystems/nix-installer-action@v23
       - name: Set up swap
         run: |
@@ -180,6 +202,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Configure GitHub credentials for Nix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          install -m 0600 /dev/null "$HOME/.netrc"
+          cat > "$HOME/.netrc" <<EOF
+          machine github.com login x-access-token password $GH_TOKEN
+          machine codeload.github.com login x-access-token password $GH_TOKEN
+          machine api.github.com login x-access-token password $GH_TOKEN
+          EOF
       - uses: DeterminateSystems/nix-installer-action@v23
       - name: Merge indexes
         env:
