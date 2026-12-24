@@ -27,6 +27,15 @@ func main() {
 		err = runExport(os.Args[2:])
 	case "merge":
 		err = runMerge(os.Args[2:])
+	case "index-equal":
+		code, equalErr := runIndexEqual(os.Args[2:])
+		if equalErr != nil {
+			log.Print(equalErr)
+			os.Exit(2)
+		}
+		os.Exit(code)
+	case "gc-plan":
+		err = runGCPlan(os.Args[2:])
 	case "filter-upstream":
 		err = runFilter(os.Args[2:])
 	case "serve":
@@ -40,7 +49,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: nix-cache <filter-upstream|export|pack|merge|serve> [options]")
+	fmt.Fprintln(os.Stderr, "usage: nix-cache <filter-upstream|export|pack|merge|index-equal|gc-plan|serve> [options]")
 	os.Exit(2)
 }
 
@@ -48,23 +57,34 @@ func runExport(arguments []string) error {
 	flags := flag.NewFlagSet("export", flag.ContinueOnError)
 	options := pack.ExportOptions{}
 	flags.StringVar(&options.PathsFile, "paths-file", "", "selected local store paths")
+	flags.StringVar(&options.ClosureFile, "closure-file", "", "optional full closure store paths for closure-scoped reuse and compaction")
 	flags.StringVar(&options.OutputDir, "output", "", "output directory")
 	flags.StringVar(&options.AssetBaseURL, "asset-base-url", "", "immutable release asset URL prefix")
 	flags.StringVar(&options.Prefix, "prefix", "", "unique chunk name prefix")
+	flags.StringVar(&options.CompactPrefix, "compact-prefix", "", "optional asset name prefix eligible for compaction")
 	flags.StringVar(&options.PublicKey, "public-key", "", "binary cache public key")
 	flags.StringVar(&options.SigningKey, "signing-key", "", "binary cache secret key file")
 	flags.StringVar(&options.PreviousIndex, "previous-index", "", "optional previous index")
 	flags.StringVar(&options.IndexName, "index-name", "index.json", "shard index filename")
 	flags.Int64Var(&options.ChunkSize, "chunk-size", 1024*1024*1024, "release chunk size in bytes")
+	flags.Float64Var(&options.MinLiveRatio, "min-live-ratio", 0.5, "compact chunks with live byte ratio below this threshold (0 disables)")
+	flags.Int64Var(&options.SmallChunkSize, "small-chunk-size", 128*1024*1024, "chunk size threshold in bytes for small-chunk compaction")
+	flags.IntVar(&options.MaxSmallChunks, "max-small-chunks", 8, "maximum small chunks before coalescing (0 disables)")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
 	if options.PathsFile == "" || options.OutputDir == "" || options.AssetBaseURL == "" || options.Prefix == "" || options.PublicKey == "" || options.SigningKey == "" {
 		return fmt.Errorf("paths-file, output, asset-base-url, prefix, public-key, and signing-key are required")
 	}
-	added, err := pack.Export(options)
+	stats, err := pack.Export(options)
 	if err == nil {
-		log.Printf("exported %d raw NARs", added)
+		log.Printf(
+			"exported %d new, %d compacted (%d chunks), %d reused",
+			stats.Added,
+			stats.Compacted,
+			stats.CompactedChunks,
+			stats.Reused,
+		)
 	}
 	return err
 }
@@ -126,13 +146,59 @@ func runMerge(arguments []string) error {
 	flags := flag.NewFlagSet("merge", flag.ContinueOnError)
 	publicKey := flags.String("public-key", "", "binary cache public key")
 	output := flags.String("output", "", "output index")
+	preferChunk := flags.String("prefer-chunk", "", "optional chunk asset substring preferred on duplicate store hashes")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
 	if *publicKey == "" || *output == "" || flags.NArg() == 0 {
 		return fmt.Errorf("public-key, output, and at least one index are required")
 	}
-	return pack.Merge(*publicKey, *output, flags.Args())
+	return pack.MergeWithOptions(pack.MergeOptions{
+		PublicKey:   *publicKey,
+		Output:      *output,
+		Inputs:      flags.Args(),
+		PreferChunk: *preferChunk,
+	})
+}
+
+func runIndexEqual(arguments []string) (int, error) {
+	flags := flag.NewFlagSet("index-equal", flag.ContinueOnError)
+	pathA := flags.String("a", "", "previous index file (may be absent)")
+	pathB := flags.String("b", "", "candidate index file")
+	if err := flags.Parse(arguments); err != nil {
+		return 2, err
+	}
+	if *pathA == "" || *pathB == "" {
+		return 2, fmt.Errorf("a and b are required")
+	}
+	equal, err := pack.IndexEqual(*pathA, *pathB)
+	if err != nil {
+		return 2, err
+	}
+	if equal {
+		return 0, nil
+	}
+	return 1, nil
+}
+
+func runGCPlan(arguments []string) error {
+	flags := flag.NewFlagSet("gc-plan", flag.ContinueOnError)
+	options := pack.GCPlanOptions{}
+	flags.StringVar(&options.IndexPath, "index", "", "active index.json path")
+	flags.StringVar(&options.PrevIndexPath, "prev-index", "", "optional previous index.prev.json path")
+	flags.StringVar(&options.AssetsJSONPath, "assets-json", "", "JSON file listing release assets")
+	flags.StringVar(&options.Prefix, "prefix", "chunk-", "asset filename prefix eligible for deletion")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	deletable, err := pack.PlanGC(options)
+	if err != nil {
+		return err
+	}
+	for _, name := range deletable {
+		fmt.Println(name)
+	}
+	return nil
 }
 
 func runServe(arguments []string) error {

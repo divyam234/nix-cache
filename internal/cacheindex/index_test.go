@@ -40,3 +40,33 @@ func TestValidateRestrictsAssetURLs(t *testing.T) {
 		t.Fatal("expected URL outside prefix to fail validation")
 	}
 }
+
+func TestPruneUnusedAssetsRemovesUnreferencedOnly(t *testing.T) {
+	document := validDocument()
+	document.Assets["unused"] = Asset{URL: "https://example.test/unused", Size: 20}
+	if removed := document.PruneUnusedAssets(); removed != 1 {
+		t.Fatalf("removed %d assets, want 1", removed)
+	}
+	if _, exists := document.Assets["unused"]; exists {
+		t.Fatal("unused asset was not pruned")
+	}
+	if _, exists := document.Assets["chunk"]; !exists {
+		t.Fatal("referenced asset was pruned")
+	}
+}
+
+func TestEqualContentIgnoresGeneratedAt(t *testing.T) {
+	first := validDocument()
+	first.GeneratedAt = "2026-01-01T00:00:00Z"
+	second := validDocument()
+	second.GeneratedAt = "2026-12-24T00:00:00Z"
+	if !first.EqualContent(second) {
+		t.Fatal("expected documents differing only in GeneratedAt to be equal")
+	}
+	entry := second.Paths[testHash]
+	entry.NAR.Extents = []Extent{{Asset: "chunk", Offset: 1, Length: 6}}
+	second.Paths[testHash] = entry
+	if first.EqualContent(second) {
+		t.Fatal("expected documents with different extents not to be equal")
+	}
+}

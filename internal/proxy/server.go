@@ -44,6 +44,8 @@ type indexStore struct {
 	mu          sync.RWMutex
 	current     *cacheindex.Document
 	refreshMu   sync.Mutex
+	etag        string
+	lastResult  RefreshResult
 }
 
 type RefreshResult struct {
@@ -208,6 +210,11 @@ func (store *indexStore) load() error {
 		return fmt.Errorf("cached index public key does not match configured key")
 	}
 	store.current = document
+	store.lastResult = RefreshResult{
+		SHA256:      fmt.Sprintf("%x", sha256.Sum256(data)),
+		GeneratedAt: document.GeneratedAt,
+		Paths:       len(document.Paths),
+	}
 	return nil
 }
 
@@ -219,11 +226,23 @@ func (store *indexStore) refresh(ctx context.Context) (RefreshResult, error) {
 	if err != nil {
 		return RefreshResult{}, fmt.Errorf("create index request: %w", err)
 	}
+	if store.etag != "" {
+		request.Header.Set("If-None-Match", store.etag)
+	}
 	response, err := store.client.Do(request)
 	if err != nil {
 		return RefreshResult{}, fmt.Errorf("download index: %w", err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotModified {
+		if store.etag == "" || store.get() == nil {
+			return RefreshResult{}, fmt.Errorf("download index: unexpected status 304 without cached index")
+		}
+		if etag := response.Header.Get("ETag"); etag != "" {
+			store.etag = etag
+		}
+		return store.lastResult, nil
+	}
 	if response.StatusCode != http.StatusOK {
 		return RefreshResult{}, fmt.Errorf("download index: status %d", response.StatusCode)
 	}
@@ -264,11 +283,14 @@ func (store *indexStore) refresh(ctx context.Context) (RefreshResult, error) {
 	store.mu.Lock()
 	store.current = document
 	store.mu.Unlock()
-	return RefreshResult{
+	result := RefreshResult{
 		SHA256:      fmt.Sprintf("%x", sha256.Sum256(data)),
 		GeneratedAt: document.GeneratedAt,
 		Paths:       len(document.Paths),
-	}, nil
+	}
+	store.etag = response.Header.Get("ETag")
+	store.lastResult = result
+	return result, nil
 }
 
 func (store *indexStore) get() *cacheindex.Document {

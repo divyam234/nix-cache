@@ -133,17 +133,25 @@ no need to copy the example automation from this README.
 
 ## How it works
 
-The workflow builds the configured closures, excludes paths already present
-in `cache.nixos.org`, and signs the remaining raw NARs. It packs them into
-chunks (up to 1 GiB each) and uploads per-architecture indexes to a draft
-release. After merging those indexes into `index.json`, it publishes the
-release. The proxy exposes standard Nix binary-cache endpoints and fetches
-NARs via validated byte-range requests to the immutable chunk assets.
+The workflow uses a two-tier setup: `magic-nix-cache-action` caches build-time
+intermediates in GitHub Actions Cache, while the public runtime cache is
+published incrementally to a rolling `cache-live` GitHub Release.
 
-Cleanup keeps the two newest published cache generations and any older assets
-referenced by their indexes; it removes older releases and tags, including
-orphaned releases or tags. A cached index may outlive its release, so refresh
-the proxy after generations expire if downloads start returning 404.
+Each build reuses unchanged store paths from the previous `index.json`,
+excludes paths already present in `cache.nixos.org`, and signs and packs only
+newly built or compacted raw NARs into immutable chunks (up to 1 GiB each).
+Chunks with less than 50% live bytes (or excess small delta chunks) are
+compacted locally without re-downloading from GitHub. Per-architecture shard
+indexes are merged into `index.json`; if nothing changed, the publish step is
+a no-op. Otherwise the previous index is rotated to `index.prev.json` before
+updating `index.json`. The proxy exposes standard Nix binary-cache endpoints,
+revalidates `index.json` with `ETag` (`304 Not Modified`), and streams NARs via
+validated byte-range requests.
+
+Garbage collection deletes any `chunk-*.bin` asset on `cache-live` (and any
+legacy `cache-*` release or tag) no longer referenced by either `index.json` or
+`index.prev.json`. A cached index may outlive the one-generation grace window,
+so refresh the proxy if downloads start returning 404.
 
 ## Development
 

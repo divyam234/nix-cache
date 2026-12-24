@@ -143,3 +143,54 @@ func (document *Document) Marshal() ([]byte, error) {
 	}
 	return append(data, '\n'), nil
 }
+
+func (document *Document) PruneUnusedAssets() int {
+	used := make(map[string]bool, len(document.Assets))
+	for _, entry := range document.Paths {
+		for _, extent := range entry.NAR.Extents {
+			used[extent.Asset] = true
+		}
+	}
+	removed := 0
+	for name := range document.Assets {
+		if !used[name] {
+			delete(document.Assets, name)
+			removed++
+		}
+	}
+	return removed
+}
+
+func (document *Document) EqualContent(other *Document) bool {
+	if document == nil || other == nil {
+		return document == other
+	}
+	if document.Version != other.Version ||
+		document.StoreDir != other.StoreDir ||
+		document.PublicKey != other.PublicKey ||
+		len(document.Assets) != len(other.Assets) ||
+		len(document.Paths) != len(other.Paths) {
+		return false
+	}
+	for name, asset := range document.Assets {
+		if otherAsset, ok := other.Assets[name]; !ok || otherAsset != asset {
+			return false
+		}
+	}
+	for storeHash, entry := range document.Paths {
+		otherEntry, ok := other.Paths[storeHash]
+		if !ok ||
+			entry.NarInfo != otherEntry.NarInfo ||
+			entry.NAR.Size != otherEntry.NAR.Size ||
+			entry.NAR.FileHash != otherEntry.NAR.FileHash ||
+			len(entry.NAR.Extents) != len(otherEntry.NAR.Extents) {
+			return false
+		}
+		for i, extent := range entry.NAR.Extents {
+			if extent != otherEntry.NAR.Extents[i] {
+				return false
+			}
+		}
+	}
+	return true
+}

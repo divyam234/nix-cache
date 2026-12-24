@@ -180,3 +180,62 @@ func TestConcurrentManualAndScheduledRefreshes(t *testing.T) {
 		t.Fatalf("refreshes published out of order: downloads=%d, saved=%s, active=%s", downloads.Load(), document.GeneratedAt, server.index.get().GeneratedAt)
 	}
 }
+
+func TestRefreshHandlesETagNotModified(t *testing.T) {
+	first := indexJSON(t, "test:key", "2026-10-31T12:00:00Z")
+	second := indexJSON(t, "test:key", "2026-11-01T12:00:00Z")
+	var currentTag atomic.Value
+	var currentBody atomic.Value
+	currentTag.Store(`"v1"`)
+	currentBody.Store(first)
+	var notModifiedCount atomic.Int64
+
+	server, cacheFile := refreshServer(t, func(w http.ResponseWriter, r *http.Request) {
+		tag := currentTag.Load().(string)
+		if r.Header.Get("If-None-Match") == tag {
+			notModifiedCount.Add(1)
+			w.Header().Set("ETag", tag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", tag)
+		_, _ = w.Write(currentBody.Load().([]byte))
+	})
+
+	beforeStat, err := os.Stat(cacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := server.index.refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notModifiedCount.Load() != 1 {
+		t.Fatalf("expected 1 304 response, got %d", notModifiedCount.Load())
+	}
+	if result.SHA256 != fmt.Sprintf("%x", sha256.Sum256(first)) || result.GeneratedAt != "2026-10-31T12:00:00Z" {
+		t.Fatalf("unexpected 304 result: %+v", result)
+	}
+	afterStat, err := os.Stat(cacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterStat.ModTime().Equal(beforeStat.ModTime()) {
+		t.Fatal("304 Not Modified should not rewrite persistent index file")
+	}
+
+	// Update upstream ETag and body; next refresh must download and update.
+	currentTag.Store(`"v2"`)
+	currentBody.Store(second)
+	updatedResult, err := server.index.refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updatedResult.SHA256 != fmt.Sprintf("%x", sha256.Sum256(second)) || updatedResult.GeneratedAt != "2026-11-01T12:00:00Z" {
+		t.Fatalf("unexpected updated result: %+v", updatedResult)
+	}
+	if server.index.get().GeneratedAt != "2026-11-01T12:00:00Z" {
+		t.Fatal("active index not updated after ETag change")
+	}
+}

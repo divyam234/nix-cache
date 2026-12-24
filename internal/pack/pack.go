@@ -31,15 +31,53 @@ type Options struct {
 }
 
 type ExportOptions struct {
-	PathsFile     string
-	OutputDir     string
-	AssetBaseURL  string
-	Prefix        string
-	PublicKey     string
-	SigningKey    string
-	PreviousIndex string
-	IndexName     string
-	ChunkSize     int64
+	PathsFile      string
+	ClosureFile    string
+	OutputDir      string
+	AssetBaseURL   string
+	Prefix         string
+	CompactPrefix  string
+	PublicKey      string
+	SigningKey     string
+	PreviousIndex  string
+	IndexName      string
+	ChunkSize      int64
+	MinLiveRatio   float64
+	SmallChunkSize int64
+	MaxSmallChunks int
+}
+
+type ExportStats struct {
+	Added           int
+	Reused          int
+	Compacted       int
+	CompactedChunks int
+}
+
+type MergeOptions struct {
+	PublicKey   string
+	Output      string
+	Inputs      []string
+	PreferChunk string
+}
+
+type GCPlanOptions struct {
+	IndexPath      string
+	PrevIndexPath  string
+	AssetsJSONPath string
+	Prefix         string
+}
+
+type storeBackend struct {
+	sign   func(paths []string, signingKey string) error
+	query  func(paths []string) (map[string]pathInfo, error)
+	stream func(path string, expectedSize int64, writer *chunkWriter) ([]cacheindex.Extent, error)
+}
+
+var defaultStoreBackend = storeBackend{
+	sign:   signPaths,
+	query:  queryPathInfo,
+	stream: streamNixNAR,
 }
 
 type pathInfo struct {
@@ -164,34 +202,118 @@ func Run(options Options) (int, int, error) {
 	return added, skipped, nil
 }
 
-func Export(options ExportOptions) (int, error) {
+func Export(options ExportOptions) (ExportStats, error) {
+	return exportWithBackend(options, defaultStoreBackend)
+}
+
+func exportWithBackend(options ExportOptions, backend storeBackend) (ExportStats, error) {
+	var stats ExportStats
 	if options.ChunkSize <= 0 {
-		return 0, errors.New("chunk size must be positive")
+		return stats, errors.New("chunk size must be positive")
+	}
+	if options.MinLiveRatio < 0 || options.MinLiveRatio > 1 {
+		return stats, errors.New("min-live-ratio must be between 0 and 1")
+	}
+	if options.SmallChunkSize < 0 || options.MaxSmallChunks < 0 {
+		return stats, errors.New("compaction chunk thresholds must be non-negative")
 	}
 	if options.IndexName == "" {
 		options.IndexName = "index.json"
 	}
-	paths, err := readPathLines(options.PathsFile)
+	selectedPaths, err := readPathLines(options.PathsFile)
 	if err != nil {
-		return 0, err
+		return stats, err
 	}
 	if err := os.MkdirAll(options.OutputDir, 0o755); err != nil {
-		return 0, fmt.Errorf("create output directory: %w", err)
+		return stats, fmt.Errorf("create output directory: %w", err)
 	}
-	document, err := loadIndex(options.PreviousIndex, options.PublicKey)
+	prevDoc, err := loadIndex(options.PreviousIndex, options.PublicKey)
 	if err != nil {
-		return 0, err
+		return stats, err
 	}
-	document.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
-	if len(paths) == 0 {
-		return 0, writeDocument(filepath.Join(options.OutputDir, options.IndexName), document)
+
+	var document *cacheindex.Document
+	var toExport []string
+	queued := make(map[string]bool)
+
+	if options.ClosureFile == "" {
+		document = prevDoc
+		document.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+		for _, path := range selectedPaths {
+			storeHash := storeHashFromPath(path)
+			if !cacheindex.ValidStoreHash(storeHash) {
+				return stats, fmt.Errorf("invalid store path %q", path)
+			}
+			if _, exists := document.Paths[storeHash]; exists || queued[storeHash] {
+				continue
+			}
+			toExport = append(toExport, path)
+			queued[storeHash] = true
+			stats.Added++
+		}
+	} else {
+		closurePaths, err := readPathLines(options.ClosureFile)
+		if err != nil {
+			return stats, err
+		}
+		closureHashes := make(map[string]bool, len(closurePaths))
+		for _, path := range closurePaths {
+			storeHash := storeHashFromPath(path)
+			if !cacheindex.ValidStoreHash(storeHash) {
+				return stats, fmt.Errorf("invalid closure store path %q", path)
+			}
+			closureHashes[storeHash] = true
+		}
+		compactChunks := selectCompactionChunks(prevDoc, closureHashes, options)
+		stats.CompactedChunks = len(compactChunks)
+		document = cacheindex.Empty(options.PublicKey, time.Now().UTC().Format(time.RFC3339))
+
+		for _, path := range closurePaths {
+			storeHash := storeHashFromPath(path)
+			entry, exists := prevDoc.Paths[storeHash]
+			if !exists {
+				continue
+			}
+			if usesAnyAsset(entry, compactChunks) {
+				if !queued[storeHash] {
+					toExport = append(toExport, path)
+					queued[storeHash] = true
+					stats.Compacted++
+				}
+				continue
+			}
+			extents := append([]cacheindex.Extent(nil), entry.NAR.Extents...)
+			entry.NAR.Extents = extents
+			document.Paths[storeHash] = entry
+			for _, extent := range extents {
+				document.Assets[extent.Asset] = prevDoc.Assets[extent.Asset]
+			}
+			stats.Reused++
+		}
+		for _, path := range selectedPaths {
+			storeHash := storeHashFromPath(path)
+			if !cacheindex.ValidStoreHash(storeHash) {
+				return stats, fmt.Errorf("invalid store path %q", path)
+			}
+			if _, reused := document.Paths[storeHash]; reused || queued[storeHash] {
+				continue
+			}
+			toExport = append(toExport, path)
+			queued[storeHash] = true
+			stats.Added++
+		}
 	}
-	if err := signPaths(paths, options.SigningKey); err != nil {
-		return 0, err
+
+	sort.Strings(toExport)
+	if len(toExport) == 0 {
+		return stats, writeDocument(filepath.Join(options.OutputDir, options.IndexName), document)
 	}
-	metadata, err := queryPathInfo(paths)
+	if err := backend.sign(toExport, options.SigningKey); err != nil {
+		return stats, err
+	}
+	metadata, err := backend.query(toExport)
 	if err != nil {
-		return 0, err
+		return stats, err
 	}
 	writer := &chunkWriter{
 		outputDir:    options.OutputDir,
@@ -200,46 +322,21 @@ func Export(options ExportOptions) (int, error) {
 		chunkSize:    options.ChunkSize,
 		assets:       document.Assets,
 	}
-	added := 0
-	for _, path := range paths {
+	for _, path := range toExport {
 		storeHash := storeHashFromPath(path)
-		if !cacheindex.ValidStoreHash(storeHash) {
-			return added, fmt.Errorf("invalid store path %q", path)
-		}
-		if _, exists := document.Paths[storeHash]; exists {
-			continue
-		}
 		info, exists := metadata[path]
 		if !exists {
-			return added, fmt.Errorf("nix path-info returned no metadata for %s", path)
+			return stats, fmt.Errorf("nix path-info returned no metadata for %s", path)
 		}
 		if info.NarSize <= 0 || info.NarHash == "" {
-			return added, fmt.Errorf("nix path-info returned invalid NAR metadata for %s", path)
+			return stats, fmt.Errorf("nix path-info returned invalid NAR metadata for %s", path)
 		}
 		if !hasSignature(info.Signatures, options.PublicKey) {
-			return added, fmt.Errorf("%s is not signed by the configured cache key", path)
+			return stats, fmt.Errorf("%s is not signed by the configured cache key", path)
 		}
-		command := exec.Command("nix", "nar", "pack", path)
-		stdout, err := command.StdoutPipe()
+		extents, err := backend.stream(path, info.NarSize, writer)
 		if err != nil {
-			return added, fmt.Errorf("open NAR stream for %s: %w", path, err)
-		}
-		var standardError bytes.Buffer
-		command.Stderr = &standardError
-		if err := command.Start(); err != nil {
-			return added, fmt.Errorf("start NAR export for %s: %w", path, err)
-		}
-		extents, copyErr := writer.addReader(stdout, info.NarSize)
-		extra, extraErr := io.Copy(io.Discard, stdout)
-		waitErr := command.Wait()
-		if copyErr != nil {
-			return added, fmt.Errorf("export NAR for %s: %w", path, copyErr)
-		}
-		if extraErr != nil || extra != 0 {
-			return added, fmt.Errorf("NAR size mismatch for %s", path)
-		}
-		if waitErr != nil {
-			return added, fmt.Errorf("export NAR for %s: %w: %s", path, waitErr, strings.TrimSpace(standardError.String()))
+			return stats, err
 		}
 		document.Paths[storeHash] = cacheindex.PathEntry{
 			NarInfo: makeNarInfo(path, storeHash, info),
@@ -249,15 +346,96 @@ func Export(options ExportOptions) (int, error) {
 				Extents:  extents,
 			},
 		}
-		added++
 	}
 	if err := writer.close(); err != nil {
-		return added, err
+		return stats, err
 	}
-	if err := document.Validate(""); err != nil {
-		return added, fmt.Errorf("validate generated index: %w", err)
+	document.PruneUnusedAssets()
+	return stats, writeDocument(filepath.Join(options.OutputDir, options.IndexName), document)
+}
+
+func selectCompactionChunks(prevDoc *cacheindex.Document, closureHashes map[string]bool, options ExportOptions) map[string]bool {
+	compact := make(map[string]bool)
+	if prevDoc == nil || len(prevDoc.Paths) == 0 || len(closureHashes) == 0 {
+		return compact
 	}
-	return added, writeDocument(filepath.Join(options.OutputDir, options.IndexName), document)
+	liveBytes := make(map[string]int64)
+	totalPrevBytes := make(map[string]int64)
+	for storeHash, entry := range prevDoc.Paths {
+		inClosure := closureHashes[storeHash]
+		for _, extent := range entry.NAR.Extents {
+			totalPrevBytes[extent.Asset] += extent.Length
+			if inClosure {
+				liveBytes[extent.Asset] += extent.Length
+			}
+		}
+	}
+	var smallChunks []string
+	for assetName, live := range liveBytes {
+		asset, ok := prevDoc.Assets[assetName]
+		if !ok || asset.Size <= 0 {
+			continue
+		}
+		owned := options.CompactPrefix == "" || strings.HasPrefix(assetName, options.CompactPrefix)
+		if owned {
+			if options.MinLiveRatio > 0 && float64(live)/float64(asset.Size) < options.MinLiveRatio {
+				compact[assetName] = true
+				continue
+			}
+			if options.MaxSmallChunks > 0 && options.SmallChunkSize > 0 && asset.Size < options.SmallChunkSize {
+				smallChunks = append(smallChunks, assetName)
+			}
+			continue
+		}
+		// Reclaim chunks created by another shard once no paths outside this closure reference them.
+		if options.MinLiveRatio > 0 && live == totalPrevBytes[assetName] && float64(live)/float64(asset.Size) < options.MinLiveRatio {
+			compact[assetName] = true
+		}
+	}
+	if options.MaxSmallChunks > 0 && len(smallChunks) > options.MaxSmallChunks {
+		for _, assetName := range smallChunks {
+			compact[assetName] = true
+		}
+	}
+	return compact
+}
+
+func usesAnyAsset(entry cacheindex.PathEntry, assets map[string]bool) bool {
+	if len(assets) == 0 {
+		return false
+	}
+	for _, extent := range entry.NAR.Extents {
+		if assets[extent.Asset] {
+			return true
+		}
+	}
+	return false
+}
+
+func streamNixNAR(path string, expectedSize int64, writer *chunkWriter) ([]cacheindex.Extent, error) {
+	command := exec.Command("nix", "nar", "pack", path)
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("open NAR stream for %s: %w", path, err)
+	}
+	var standardError bytes.Buffer
+	command.Stderr = &standardError
+	if err := command.Start(); err != nil {
+		return nil, fmt.Errorf("start NAR export for %s: %w", path, err)
+	}
+	extents, copyErr := writer.addReader(stdout, expectedSize)
+	extra, extraErr := io.Copy(io.Discard, stdout)
+	waitErr := command.Wait()
+	if copyErr != nil {
+		return nil, fmt.Errorf("export NAR for %s: %w", path, copyErr)
+	}
+	if extraErr != nil || extra != 0 {
+		return nil, fmt.Errorf("NAR size mismatch for %s", path)
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("export NAR for %s: %w: %s", path, waitErr, strings.TrimSpace(standardError.String()))
+	}
+	return extents, nil
 }
 
 func readPathLines(path string) ([]string, error) {
@@ -266,11 +444,13 @@ func readPathLines(path string) ([]string, error) {
 		return nil, fmt.Errorf("open paths file: %w", err)
 	}
 	defer file.Close()
+	seen := make(map[string]bool)
 	var paths []string
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		value := strings.TrimSpace(scanner.Text())
-		if value != "" {
+		if value != "" && !seen[value] {
+			seen[value] = true
 			paths = append(paths, value)
 		}
 	}
@@ -360,8 +540,16 @@ func writeDocument(path string, document *cacheindex.Document) error {
 }
 
 func Merge(publicKey, output string, inputs []string) error {
-	merged := cacheindex.Empty(publicKey, time.Now().UTC().Format(time.RFC3339))
-	for _, input := range inputs {
+	return MergeWithOptions(MergeOptions{
+		PublicKey: publicKey,
+		Output:    output,
+		Inputs:    inputs,
+	})
+}
+
+func MergeWithOptions(options MergeOptions) error {
+	merged := cacheindex.Empty(options.PublicKey, time.Now().UTC().Format(time.RFC3339))
+	for _, input := range options.Inputs {
 		data, err := os.ReadFile(input)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", input, err)
@@ -370,7 +558,7 @@ func Merge(publicKey, output string, inputs []string) error {
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", input, err)
 		}
-		if document.PublicKey != publicKey {
+		if document.PublicKey != options.PublicKey {
 			return fmt.Errorf("%s: public key mismatch", input)
 		}
 		for name, asset := range document.Assets {
@@ -379,12 +567,20 @@ func Merge(publicKey, output string, inputs []string) error {
 			}
 			merged.Assets[name] = asset
 		}
-		for storeHash, path := range document.Paths {
-			if _, exists := merged.Paths[storeHash]; !exists {
-				merged.Paths[storeHash] = path
+		for storeHash, entry := range document.Paths {
+			existing, exists := merged.Paths[storeHash]
+			if !exists {
+				merged.Paths[storeHash] = entry
+				continue
+			}
+			if options.PreferChunk != "" &&
+				usesPreferredChunk(entry, options.PreferChunk) &&
+				!usesPreferredChunk(existing, options.PreferChunk) {
+				merged.Paths[storeHash] = entry
 			}
 		}
 	}
+	merged.PruneUnusedAssets()
 	if err := merged.Validate(""); err != nil {
 		return fmt.Errorf("validate merged index: %w", err)
 	}
@@ -392,7 +588,140 @@ func Merge(publicKey, output string, inputs []string) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(output, data)
+	return writeAtomic(options.Output, data)
+}
+
+func usesPreferredChunk(entry cacheindex.PathEntry, substr string) bool {
+	if substr == "" || len(entry.NAR.Extents) == 0 {
+		return false
+	}
+	for _, extent := range entry.NAR.Extents {
+		if !strings.Contains(extent.Asset, substr) {
+			return false
+		}
+	}
+	return true
+}
+
+func IndexEqual(pathA, pathB string) (bool, error) {
+	dataB, err := os.ReadFile(pathB)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", pathB, err)
+	}
+	docB, err := cacheindex.Parse(dataB, "")
+	if err != nil {
+		return false, fmt.Errorf("parse %s: %w", pathB, err)
+	}
+	dataA, err := os.ReadFile(pathA)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read %s: %w", pathA, err)
+	}
+	docA, err := cacheindex.Parse(dataA, "")
+	if err != nil {
+		return false, fmt.Errorf("parse %s: %w", pathA, err)
+	}
+	return docA.EqualContent(docB), nil
+}
+
+func PlanGC(options GCPlanOptions) ([]string, error) {
+	if options.IndexPath == "" || options.AssetsJSONPath == "" {
+		return nil, errors.New("index and assets-json are required")
+	}
+	if options.Prefix == "" {
+		options.Prefix = "chunk-"
+	}
+	keep := make(map[string]bool)
+	indexData, err := os.ReadFile(options.IndexPath)
+	if err != nil {
+		return nil, fmt.Errorf("read index: %w", err)
+	}
+	indexDoc, err := cacheindex.Parse(indexData, "")
+	if err != nil {
+		return nil, fmt.Errorf("parse index: %w", err)
+	}
+	recordReferencedAssets(keep, indexDoc)
+
+	if options.PrevIndexPath != "" {
+		prevData, err := os.ReadFile(options.PrevIndexPath)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("read previous index: %w", err)
+			}
+		} else {
+			prevDoc, err := cacheindex.Parse(prevData, "")
+			if err != nil {
+				return nil, fmt.Errorf("parse previous index: %w", err)
+			}
+			recordReferencedAssets(keep, prevDoc)
+		}
+	}
+
+	assetNames, err := parseReleaseAssets(options.AssetsJSONPath)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool)
+	var deletable []string
+	for _, name := range assetNames {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if !strings.HasPrefix(name, options.Prefix) || !strings.HasSuffix(name, ".bin") {
+			continue
+		}
+		if !keep[name] {
+			deletable = append(deletable, name)
+		}
+	}
+	sort.Strings(deletable)
+	return deletable, nil
+}
+
+func recordReferencedAssets(keep map[string]bool, document *cacheindex.Document) {
+	for name := range document.Assets {
+		keep[name] = true
+	}
+	for _, entry := range document.Paths {
+		for _, extent := range entry.NAR.Extents {
+			keep[extent.Asset] = true
+		}
+	}
+}
+
+func parseReleaseAssets(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read assets json: %w", err)
+	}
+	type assetEntry struct {
+		Name string `json:"name"`
+	}
+	trimmed := bytes.TrimSpace(data)
+	var entries []assetEntry
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &entries); err != nil {
+			return nil, fmt.Errorf("decode assets json: %w", err)
+		}
+	} else {
+		var wrapper struct {
+			Assets []assetEntry `json:"assets"`
+		}
+		if err := json.Unmarshal(trimmed, &wrapper); err != nil {
+			return nil, fmt.Errorf("decode assets json: %w", err)
+		}
+		entries = wrapper.Assets
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Name != "" {
+			names = append(names, entry.Name)
+		}
+	}
+	return names, nil
 }
 
 func loadIndex(path, publicKey string) (*cacheindex.Document, error) {
@@ -507,6 +836,11 @@ func (writer *chunkWriter) add(path string, size int64) ([]cacheindex.Extent, er
 }
 
 func (writer *chunkWriter) addReader(input io.Reader, size int64) ([]cacheindex.Extent, error) {
+	if writer.file != nil && writer.size > 0 && size <= writer.chunkSize && writer.size+size > writer.chunkSize {
+		if err := writer.close(); err != nil {
+			return nil, err
+		}
+	}
 	remaining := size
 	var extents []cacheindex.Extent
 	for remaining > 0 {
