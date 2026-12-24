@@ -27,7 +27,7 @@ concurrency:
 env:
   CACHE_PUBLIC_KEY: nix-cache-1:833kjCWb6yhgpaUIez65hOJBJUZDkns+ybXW/WJMsYI=
   RELEASE_TAG: cache-live
-  CACHE_COMPRESSION: ${{ inputs.compression || 'none' }}
+  CACHE_COMPRESSION: ${{ inputs.compression || 'zstd' }}
   CACHE_RECOMPRESS: ${{ inputs.recompress == true }}
   GH_REPO: ${{ github.repository }}
   NIX_CONFIG: access-tokens = github.com=${{ github.token }}
