@@ -110,3 +110,66 @@ func TestRejectedCachedRedirectRefreshes(t *testing.T) {
 		t.Fatalf("body %q redirects %d", output.String(), redirects.Load())
 	}
 }
+
+func TestServeZstdNARAndRejectMismatchedExtension(t *testing.T) {
+	data := []byte("0123456789")
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		value := strings.TrimPrefix(r.Header.Get("Range"), "bytes=")
+		startText, endText, _ := strings.Cut(value, "-")
+		start, _ := strconv.Atoi(startText)
+		end, _ := strconv.Atoi(endText)
+		body := data[start : end+1]
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(body)
+	}))
+	defer cdn.Close()
+	source, err := newRangeSource(cdn.Client(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	narInfo := "StorePath: /nix/store/" + testHash + "-zstd\n" +
+		"URL: nar/" + testHash + ".nar.zst\n" +
+		"Compression: zstd\n" +
+		"FileHash: sha256-fixture\n" +
+		"FileSize: 4\n" +
+		"NarHash: sha256-raw\n" +
+		"NarSize: 10\n" +
+		"Sig: cache:test\n"
+	document := &cacheindex.Document{
+		Assets: map[string]cacheindex.Asset{"one": {URL: cdn.URL, Size: 10}},
+		Paths: map[string]cacheindex.PathEntry{
+			testHash: {
+				NarInfo: narInfo,
+				NAR:     cacheindex.NAR{Size: 4, FileHash: "sha256-fixture", Extents: []cacheindex.Extent{{Asset: "one", Offset: 3, Length: 4}}},
+			},
+		},
+	}
+	server := httptest.NewServer(&Server{index: &indexStore{current: document}, ranges: source})
+	defer server.Close()
+
+	// Mismatched .nar extension must 404.
+	mismatch, err := http.Get(server.URL + "/nar/" + testHash + ".nar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mismatch.Body.Close()
+	if mismatch.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for mismatched extension, got %d", mismatch.StatusCode)
+	}
+
+	// Matching .nar.zst must stream the compressed bytes with application/zstd.
+	resp, err := http.Get(server.URL + "/nar/" + testHash + ".nar.zst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "3456" {
+		t.Fatalf("status=%d body=%q err=%v", resp.StatusCode, body, err)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/zstd" {
+		t.Fatalf("Content-Type=%q, want application/zstd", ct)
+	}
+}

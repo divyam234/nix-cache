@@ -137,16 +137,18 @@ The workflow publishes closures incrementally to a rolling `cache-live` GitHub
 Release while using the previous release's `index.json` via the local
 `nix-cache` proxy during CI builds.
 
-Each build reuses unchanged store paths from the previous `index.json`,
-excludes paths already present in `cache.nixos.org`, and signs and packs only
-newly built or compacted raw NARs into immutable chunks (up to 1 GiB each).
-Chunks with less than 50% live bytes (or excess small delta chunks) are
-compacted locally without re-downloading from GitHub. Per-architecture shard
-indexes are merged into `index.json`; if nothing changed, the publish step is
-a no-op. Otherwise the previous index is rotated to `index.prev.json` before
-updating `index.json`. The proxy exposes standard Nix binary-cache endpoints,
-revalidates `index.json` with `ETag` (`304 Not Modified`), and streams NARs via
-validated byte-range requests.
+Each run evaluates configuration output paths once and skips `nix build` for
+targets already present in the previous `index.json`, reconstructing their
+private closures from indexed `References:`. Only changed targets are built,
+filtered against `cache.nixos.org`, signed, and packed (with `zstd` compression
+by default, while preserving backward compatibility with uncompressed `none`
+entries) into immutable chunks (up to 1 GiB each). Chunks with less than 50%
+live bytes or excess small delta chunks are compacted automatically. Per-arch
+shard indexes are merged into `index.json`; if nothing changed, the publish step
+is a no-op. Otherwise the previous index is rotated to `index.prev.json` before
+updating `index.json`. The proxy exposes standard Nix binary-cache endpoints
+(serving both `.nar` and `.nar.zst`), revalidates `index.json` with `ETag`
+(`304 Not Modified`), and streams NARs via validated byte-range requests.
 
 Garbage collection deletes any `chunk-*.bin` asset on `cache-live` (and any
 legacy `cache-*` release or tag) no longer referenced by either `index.json` or

@@ -36,6 +36,12 @@ func main() {
 		os.Exit(code)
 	case "gc-plan":
 		err = runGCPlan(os.Args[2:])
+	case "plan-targets":
+		err = runPlanTargets(os.Args[2:])
+	case "inspect":
+		err = runInspect(os.Args[2:])
+	case "verify-chunk":
+		err = runVerifyChunk(os.Args[2:])
 	case "filter-upstream":
 		err = runFilter(os.Args[2:])
 	case "serve":
@@ -49,7 +55,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: nix-cache <filter-upstream|export|pack|merge|index-equal|gc-plan|serve> [options]")
+	fmt.Fprintln(os.Stderr, "usage: nix-cache <filter-upstream|export|pack|merge|index-equal|gc-plan|plan-targets|inspect|verify-chunk|serve> [options]")
 	os.Exit(2)
 }
 
@@ -66,8 +72,13 @@ func runExport(arguments []string) error {
 	flags.StringVar(&options.SigningKey, "signing-key", "", "binary cache secret key file")
 	flags.StringVar(&options.PreviousIndex, "previous-index", "", "optional previous index")
 	flags.StringVar(&options.IndexName, "index-name", "index.json", "shard index filename")
+	flags.StringVar(&options.Compression, "compression", "none", "NAR compression format: none or zstd")
+	flags.IntVar(&options.ZstdLevel, "zstd-level", 3, "zstd compression level when --compression=zstd")
+	flags.IntVar(&options.Workers, "workers", 0, "parallel compression/fetch workers (0 = auto)")
+	flags.BoolVar(&options.Recompress, "recompress", false, "re-pack owned chunks whose entries use a different compression format")
+	flags.StringVar(&options.ProxyURL, "proxy-url", "", "optional local proxy URL for compacting/recompressing paths not in local /nix/store")
 	flags.Int64Var(&options.ChunkSize, "chunk-size", 1024*1024*1024, "release chunk size in bytes")
-	flags.Float64Var(&options.MinLiveRatio, "min-live-ratio", 0.5, "compact chunks with live byte ratio below this threshold (0 disables)")
+	flags.Float64Var(&options.MinLiveRatio, "min-live-ratio", 0.5, "compact chunks whose live byte ratio falls below this threshold (0 disables)")
 	flags.Int64Var(&options.SmallChunkSize, "small-chunk-size", 128*1024*1024, "chunk size threshold in bytes for small-chunk compaction")
 	flags.IntVar(&options.MaxSmallChunks, "max-small-chunks", 8, "maximum small chunks before coalescing (0 disables)")
 	if err := flags.Parse(arguments); err != nil {
@@ -79,11 +90,13 @@ func runExport(arguments []string) error {
 	stats, err := pack.Export(options)
 	if err == nil {
 		log.Printf(
-			"exported %d new, %d compacted (%d chunks), %d reused",
+			"exported %d new, %d compacted, %d recompressed (%d chunks), %d reused (compression=%s)",
 			stats.Added,
 			stats.Compacted,
+			stats.Recompressed,
 			stats.CompactedChunks,
 			stats.Reused,
+			options.Compression,
 		)
 	}
 	return err
@@ -198,6 +211,71 @@ func runGCPlan(arguments []string) error {
 	for _, name := range deletable {
 		fmt.Println(name)
 	}
+	return nil
+}
+
+func runPlanTargets(arguments []string) error {
+	flags := flag.NewFlagSet("plan-targets", flag.ContinueOnError)
+	options := pack.PlanTargetsOptions{}
+	flags.StringVar(&options.PreviousIndex, "previous-index", "", "optional previous index.json path")
+	flags.StringVar(&options.TargetsJSON, "targets-json", "", "JSON array of {target, storePath} objects")
+	flags.StringVar(&options.BuildTargetsOut, "build-targets-out", "", "output JSON array of targets needing nix build")
+	flags.StringVar(&options.CachedClosureOut, "cached-closure-out", "", "output file of reconstructed cached store paths")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	res, err := pack.PlanTargets(options)
+	if err == nil {
+		log.Printf(
+			"planned %d targets: %d cached (%d private closure paths), %d to build",
+			res.TotalTargets,
+			res.CachedTargets,
+			res.CachedClosurePaths,
+			res.BuildTargets,
+		)
+	}
+	return err
+}
+
+func runInspect(arguments []string) error {
+	flags := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	indexPath := flags.String("index", "", "index.json path")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if *indexPath == "" {
+		return fmt.Errorf("index is required")
+	}
+	report, err := pack.InspectIndex(*indexPath)
+	if err != nil {
+		return err
+	}
+	fmt.Print(pack.FormatIndexReport(report))
+	return nil
+}
+
+func runVerifyChunk(arguments []string) error {
+	flags := flag.NewFlagSet("verify-chunk", flag.ContinueOnError)
+	indexPath := flags.String("index", "", "index.json path")
+	chunkPath := flags.String("chunk", "", "local chunk-*.bin path")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	if *indexPath == "" || *chunkPath == "" {
+		return fmt.Errorf("index and chunk are required")
+	}
+	report, err := pack.VerifyChunk(*indexPath, *chunkPath)
+	if err != nil {
+		return err
+	}
+	log.Printf(
+		"verified %s: %d paths ok (%d multi-chunk skipped), raw=%d bytes, stored=%d bytes",
+		report.ChunkName,
+		report.VerifiedPaths,
+		report.SkippedPaths,
+		report.RawBytes,
+		report.StoredBytes,
+	)
 	return nil
 }
 

@@ -26,6 +26,7 @@
             src = self;
             vendorHash = null;
             subPackages = [ "cmd/nix-cache" ];
+            nativeCheckInputs = [ pkgs.zstd ];
           };
           default = nix-cache;
         }

@@ -2,6 +2,18 @@ name: publish
 
 on:
   workflow_dispatch:
+    inputs:
+      compression:
+        description: NAR compression format for newly exported chunks
+        type: choice
+        options:
+          - zstd
+          - none
+        default: zstd
+      recompress:
+        description: Recompress existing chunks whose compression differs from the selected format
+        type: boolean
+        default: false
   repository_dispatch:
     types: [dotfiles-flake-updated]
 
@@ -15,6 +27,8 @@ concurrency:
 env:
   CACHE_PUBLIC_KEY: nix-cache-1:833kjCWb6yhgpaUIez65hOJBJUZDkns+ybXW/WJMsYI=
   RELEASE_TAG: cache-live
+  CACHE_COMPRESSION: ${{ inputs.compression || 'none' }}
+  CACHE_RECOMPRESS: ${{ inputs.recompress == true }}
   NIX_CONFIG: access-tokens = github.com=${{ github.token }}
 
 jobs:
@@ -24,16 +38,86 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: divyam234/dotfiles
           path: dotfiles
           ref: ${{ github.event.client_payload.sha || 'main' }}
-      - uses: DeterminateSystems/nix-installer-action@v23
-      - name: Discover configurations and runners
-        id: matrix
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build nix-cache binaries
         run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/bin/nix-cache-x86-64" ./cmd/nix-cache
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/bin/nix-cache-aarch64" ./cmd/nix-cache
+          chmod +x "$RUNNER_TEMP/bin/nix-cache-x86-64" "$RUNNER_TEMP/bin/nix-cache-aarch64"
+      - name: Upload nix-cache binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: nix-cache-bin
+          path: ${{ runner.temp }}/bin/nix-cache-*
+          if-no-files-found: error
+          retention-days: 1
+      - name: Ensure rolling cache release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --latest=false \
+              --title "Nix cache ($RELEASE_TAG)" \
+              --notes "Rolling immutable NAR chunks updated incrementally."
+          fi
+      - name: Cache Nix evaluation state
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/nix
+          key: nix-eval-x86_64-${{ hashFiles('dotfiles/flake.lock') }}
+          restore-keys: |
+            nix-eval-x86_64-
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - name: Discover configurations, store paths, and runners
+        id: matrix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          nix_options=()
+          latest_tag=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          if [[ -n "$latest_tag" ]]; then
+            mkdir -p "$RUNNER_TEMP/previous-cache"
+            if gh release download "$latest_tag" --pattern index.json --output "$RUNNER_TEMP/previous-cache/index.json"; then
+              gh_base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases"
+              "$RUNNER_TEMP/bin/nix-cache-x86-64" serve \
+                --index-url "${gh_base}/latest/download/index.json" \
+                --index-cache "$RUNNER_TEMP/previous-cache/index.json" \
+                --asset-url-prefix "${gh_base}/download/" \
+                --public-key "$CACHE_PUBLIC_KEY" \
+                --max-downloads 16 \
+                > "$RUNNER_TEMP/previous-cache/proxy.log" 2>&1 &
+              proxy_pid=$!
+              trap 'kill "$proxy_pid" 2>/dev/null || true' EXIT
+              for _ in {1..30}; do
+                if curl --fail --silent http://127.0.0.1:7745/healthz > /dev/null; then
+                  break
+                fi
+                if ! kill -0 "$proxy_pid" 2>/dev/null; then
+                  cat "$RUNNER_TEMP/previous-cache/proxy.log"
+                  exit 1
+                fi
+                sleep 1
+              done
+              curl --fail --silent http://127.0.0.1:7745/healthz > /dev/null
+              nix_options=(
+                --option extra-substituters http://127.0.0.1:7745
+                --option extra-trusted-public-keys "$CACHE_PUBLIC_KEY"
+              )
+            fi
+          fi
+
           # shellcheck disable=SC2016 # Nix interpolates ${name}, not the shell.
-          roots=$(nix eval --impure --json --expr '
+          roots=$(nix eval "${nix_options[@]}" --impure --json --expr '
             let
               flake = builtins.getFlake (toString ./dotfiles);
               nixos = flake.nixosConfigurations or {};
@@ -42,10 +126,12 @@ jobs:
               (map (name: {
                 system = nixos.${name}.config.system.build.toplevel.system;
                 target = "nixosConfigurations.${builtins.toJSON name}.config.system.build.toplevel";
+                storePath = nixos.${name}.config.system.build.toplevel.outPath;
               }) (builtins.attrNames nixos)) ++
               (map (name: {
                 system = homes.${name}.activationPackage.system;
                 target = "homeConfigurations.${builtins.toJSON name}.activationPackage";
+                storePath = homes.${name}.activationPackage.outPath;
               }) (builtins.attrNames homes))
           ')
           matrix=$(jq -c '
@@ -59,44 +145,68 @@ jobs:
                              elif $system == "aarch64-linux" then "ubuntu-24.04-arm"
                              else error("No runner for " + $system) end),
                     prefix: (if $system == "x86_64-linux" then "x86-64" else "aarch64" end),
-                    targets: map(.target)
+                    targets: map({target, storePath})
                   }
               )}
           ' <<< "$roots")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "$matrix" | jq .
 
-  prepare:
-    needs: discover
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Ensure rolling cache release exists
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" \
-              --latest=false \
-              --title "Nix cache ($RELEASE_TAG)" \
-              --notes "Rolling immutable raw NAR chunks updated incrementally."
-          fi
-
   build:
-    needs: [prepare, discover]
+    needs: discover
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: nix-cache-bin
+          path: ${{ runner.temp }}/bin
+      - name: Plan cached vs uncached targets
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS_JSON: ${{ toJSON(matrix.targets) }}
+        run: |
+          tool="$RUNNER_TEMP/bin/nix-cache-${{ matrix.prefix }}"
+          chmod +x "$tool"
+          mkdir -p "$RUNNER_TEMP/previous-cache"
+          latest_tag=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          plan_args=()
+          if [[ -n "$latest_tag" ]] && gh release download "$latest_tag" --pattern index.json --output "$RUNNER_TEMP/previous-cache/index.json"; then
+            plan_args+=(--previous-index "$RUNNER_TEMP/previous-cache/index.json")
+          else
+            rm -f "$RUNNER_TEMP/previous-cache/index.json"
+            echo "No previous cache generation is available"
+          fi
+          printf '%s\n' "$TARGETS_JSON" > "$RUNNER_TEMP/targets.json"
+          "$tool" plan-targets \
+            "${plan_args[@]}" \
+            --targets-json "$RUNNER_TEMP/targets.json" \
+            --build-targets-out "$RUNNER_TEMP/build-targets.json" \
+            --cached-closure-out "$RUNNER_TEMP/cached-closure-paths"
+          build_count=$(jq 'length' "$RUNNER_TEMP/build-targets.json")
+          echo "build_count=$build_count" >> "$GITHUB_OUTPUT"
+          echo "needs_build=$([[ "$build_count" -gt 0 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
+        if: steps.plan.outputs.needs_build == 'true'
         with:
           repository: divyam234/dotfiles
           path: dotfiles
           ref: ${{ github.event.client_payload.sha || 'main' }}
+      - name: Cache Nix evaluation state
+        if: steps.plan.outputs.needs_build == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/nix
+          key: nix-eval-${{ matrix.prefix }}-${{ hashFiles('dotfiles/flake.lock') }}
+          restore-keys: |
+            nix-eval-${{ matrix.prefix }}-
       - uses: DeterminateSystems/nix-installer-action@v23
+        if: steps.plan.outputs.needs_build == 'true'
       - name: Set up swap
+        if: steps.plan.outputs.needs_build == 'true'
         run: |
           if ! sudo fallocate -l 16G /mnt/swapfile; then
             sudo rm -f /mnt/swapfile
@@ -106,21 +216,23 @@ jobs:
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
           free -h
-      - name: Build closures
-        env:
-          TARGETS_JSON: ${{ toJSON(matrix.targets) }}
+      - name: Build uncached closures
+        if: steps.plan.outputs.needs_build == 'true'
         run: |
-          nix build .#nix-cache --out-link "$RUNNER_TEMP/tool"
-          nix_options=()
+          tool="$RUNNER_TEMP/bin/nix-cache-${{ matrix.prefix }}"
+          nix_options=(
+            --option max-substitution-jobs 32
+            --option http-connections 64
+          )
           previous_index=""
-          index_url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/index.json"
-          if curl --fail --location --silent --show-error "$index_url" --output /dev/null; then
-            mkdir -p "$RUNNER_TEMP/previous-cache"
-            "$RUNNER_TEMP/tool/bin/nix-cache" serve \
-              --index-url "$index_url" \
+          if [[ -f "$RUNNER_TEMP/previous-cache/index.json" ]]; then
+            gh_base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases"
+            "$tool" serve \
+              --index-url "${gh_base}/latest/download/index.json" \
               --index-cache "$RUNNER_TEMP/previous-cache/index.json" \
-              --asset-url-prefix "https://github.com/$GITHUB_REPOSITORY/releases/download/" \
+              --asset-url-prefix "${gh_base}/download/" \
               --public-key "$CACHE_PUBLIC_KEY" \
+              --max-downloads 32 \
               > "$RUNNER_TEMP/previous-cache/proxy.log" 2>&1 &
             proxy_pid=$!
             trap 'kill "$proxy_pid" 2>/dev/null || true' EXIT
@@ -137,53 +249,89 @@ jobs:
             done
             curl --fail --silent http://127.0.0.1:7745/healthz > /dev/null
             previous_index="$RUNNER_TEMP/previous-cache/index.json"
-            nix_options=(
+            nix_options+=(
               --option extra-substituters http://127.0.0.1:7745
               --option extra-trusted-public-keys "$CACHE_PUBLIC_KEY"
             )
-          else
-            echo "No previous cache generation is available"
           fi
 
-          mapfile -t targets < <(jq -r '.[]' <<< "$TARGETS_JSON")
+          mapfile -t targets < <(jq -r '.[]' "$RUNNER_TEMP/build-targets.json")
           installables=()
           for target in "${targets[@]}"; do
             [[ -n "$target" ]] && installables+=("./dotfiles#$target")
           done
           nix build "${nix_options[@]}" --no-link --print-out-paths "${installables[@]}" > "$RUNNER_TEMP/outputs"
           mapfile -t outputs < "$RUNNER_TEMP/outputs"
-          nix path-info --recursive "${outputs[@]}" > "$RUNNER_TEMP/closure-paths"
+          nix path-info --recursive "${outputs[@]}" > "$RUNNER_TEMP/built-closure-paths"
 
           filter_args=(
-            --paths-file "$RUNNER_TEMP/closure-paths"
+            --paths-file "$RUNNER_TEMP/built-closure-paths"
             --output "$RUNNER_TEMP/selected-paths"
           )
           if [[ -n "$previous_index" && -f "$previous_index" ]]; then
             filter_args+=(--previous-index "$previous_index")
           fi
-          "$RUNNER_TEMP/tool/bin/nix-cache" filter-upstream "${filter_args[@]}"
+          "$tool" filter-upstream "${filter_args[@]}"
       - name: Export signed delta chunks
         env:
           CACHE_SIGNING_KEY: ${{ secrets.CACHE_SIGNING_KEY }}
         run: |
-          install -m 0600 /dev/null "$RUNNER_TEMP/cache-key"
-          printf '%s\n' "$CACHE_SIGNING_KEY" > "$RUNNER_TEMP/cache-key"
+          tool="$RUNNER_TEMP/bin/nix-cache-${{ matrix.prefix }}"
+          if [[ "$CACHE_COMPRESSION" == "zstd" ]] && ! command -v zstd > /dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y zstd
+          fi
+          touch "$RUNNER_TEMP/built-closure-paths" "$RUNNER_TEMP/selected-paths"
+          cat "$RUNNER_TEMP/cached-closure-paths" "$RUNNER_TEMP/built-closure-paths" | awk 'NF' | sort -u > "$RUNNER_TEMP/closure-paths"
+
+          gh_base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases"
           export_args=(
             --paths-file "$RUNNER_TEMP/selected-paths"
             --closure-file "$RUNNER_TEMP/closure-paths"
             --output "$RUNNER_TEMP/release"
-            --asset-base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG"
+            --asset-base-url "${gh_base}/download/$RELEASE_TAG"
             --prefix "${{ matrix.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}"
             --compact-prefix "chunk-${{ matrix.prefix }}-"
             --public-key "$CACHE_PUBLIC_KEY"
             --signing-key "$RUNNER_TEMP/cache-key"
             --index-name "shard-${{ matrix.prefix }}.json"
+            --compression "$CACHE_COMPRESSION"
+            --zstd-level 3
           )
-          if [[ -f "$RUNNER_TEMP/previous-cache/index.json" ]]; then
-            export_args+=(--previous-index "$RUNNER_TEMP/previous-cache/index.json")
+          if [[ "$CACHE_RECOMPRESS" == "true" ]]; then
+            export_args+=(--recompress)
           fi
-          "$RUNNER_TEMP/tool/bin/nix-cache" export "${export_args[@]}"
-          rm -f "$RUNNER_TEMP/cache-key"
+          if [[ -f "$RUNNER_TEMP/previous-cache/index.json" ]]; then
+            "$tool" serve \
+              --index-url "${gh_base}/latest/download/index.json" \
+              --index-cache "$RUNNER_TEMP/previous-cache/index.json" \
+              --asset-url-prefix "${gh_base}/download/" \
+              --public-key "$CACHE_PUBLIC_KEY" \
+              --max-downloads 32 \
+              > "$RUNNER_TEMP/previous-cache/export-proxy.log" 2>&1 &
+            proxy_pid=$!
+            trap 'kill "$proxy_pid" 2>/dev/null || true; rm -f "$RUNNER_TEMP/cache-key"' EXIT
+            for _ in {1..30}; do
+              if curl --fail --silent http://127.0.0.1:7745/healthz > /dev/null; then
+                break
+              fi
+              if ! kill -0 "$proxy_pid" 2>/dev/null; then
+                cat "$RUNNER_TEMP/previous-cache/export-proxy.log"
+                exit 1
+              fi
+              sleep 1
+            done
+            curl --fail --silent http://127.0.0.1:7745/healthz > /dev/null
+            export_args+=(
+              --previous-index "$RUNNER_TEMP/previous-cache/index.json"
+              --proxy-url "http://127.0.0.1:7745"
+            )
+          else
+            trap 'rm -f "$RUNNER_TEMP/cache-key"' EXIT
+          fi
+
+          install -m 0600 /dev/null "$RUNNER_TEMP/cache-key"
+          printf '%s\n' "$CACHE_SIGNING_KEY" > "$RUNNER_TEMP/cache-key"
+          "$tool" export "${export_args[@]}"
       - name: Upload delta chunks
         env:
           GH_TOKEN: ${{ github.token }}
@@ -208,7 +356,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: actions/download-artifact@v8
+        with:
+          name: nix-cache-bin
+          path: ${{ runner.temp }}/bin
       - uses: actions/download-artifact@v8
         with:
           pattern: shard-*
@@ -218,18 +369,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          nix build .#nix-cache --out-link "$RUNNER_TEMP/tool"
+          tool="$RUNNER_TEMP/bin/nix-cache-x86-64"
+          chmod +x "$tool"
           shopt -s nullglob
           indexes=("$RUNNER_TEMP/indexes"/shard-*.json)
           if (( ${#indexes[@]} == 0 )); then
             echo "No shard indexes found" >&2
             exit 1
           fi
-          "$RUNNER_TEMP/tool/bin/nix-cache" merge \
+          "$tool" merge \
             --public-key "$CACHE_PUBLIC_KEY" \
             --prefer-chunk "-${{ github.run_id }}-${{ github.run_attempt }}-" \
             --output "$RUNNER_TEMP/index.json" \
             "${indexes[@]}"
+          "$tool" inspect --index "$RUNNER_TEMP/index.json"
 
           latest_tag=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
           if [[ -n "$latest_tag" ]]; then
@@ -239,7 +392,7 @@ jobs:
           fi
 
           set +e
-          "$RUNNER_TEMP/tool/bin/nix-cache" index-equal \
+          "$tool" index-equal \
             --a "$RUNNER_TEMP/current-index.json" \
             --b "$RUNNER_TEMP/index.json"
           equal_rc=$?
@@ -287,7 +440,8 @@ jobs:
             inspect_indexes+=("$RUNNER_TEMP/gc-prev-index.json")
           fi
 
-          if ! deletable=$("$RUNNER_TEMP/tool/bin/nix-cache" gc-plan "${gc_args[@]}"); then
+          tool="$RUNNER_TEMP/bin/nix-cache-x86-64"
+          if ! deletable=$("$tool" gc-plan "${gc_args[@]}"); then
             echo "::warning::Skipping GC because gc-plan failed"
             exit 0
           fi

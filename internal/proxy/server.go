@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,7 +22,7 @@ import (
 
 var (
 	narInfoPath = regexp.MustCompile(`^/([0-9abcdfghijklmnpqrsvwxyz]{32})\.narinfo$`)
-	narPath     = regexp.MustCompile(`^/nar/([0-9abcdfghijklmnpqrsvwxyz]{32})\.nar$`)
+	narPath     = regexp.MustCompile(`^/nar/([0-9abcdfghijklmnpqrsvwxyz]{32})\.nar(\.zst)?$`)
 )
 
 type Config struct {
@@ -63,8 +64,8 @@ type Server struct {
 
 func New(config Config) (*Server, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = 32
-	transport.MaxIdleConnsPerHost = 16
+	transport.MaxIdleConns = max(32, config.MaxDownloads*2)
+	transport.MaxIdleConnsPerHost = max(16, config.MaxDownloads)
 	transport.IdleConnTimeout = 90 * time.Second
 	client := &http.Client{Transport: transport, Timeout: config.HTTPTimeout}
 	ranges, err := newRangeSource(client, config.MaxDownloads)
@@ -130,6 +131,10 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 			http.NotFound(response, request)
 			return
 		}
+		if urlField := cacheindex.ParseNarInfo(path.NarInfo)["URL"]; urlField != "" && "/"+urlField != request.URL.Path {
+			http.NotFound(response, request)
+			return
+		}
 		server.serveNAR(response, request, document, path)
 	default:
 		http.NotFound(response, request)
@@ -153,7 +158,11 @@ func (server *Server) handleRefresh(response http.ResponseWriter, request *http.
 }
 
 func (server *Server) serveNAR(response http.ResponseWriter, request *http.Request, document *cacheindex.Document, path cacheindex.PathEntry) {
-	response.Header().Set("Content-Type", "application/x-nix-nar")
+	contentType := "application/x-nix-nar"
+	if strings.HasSuffix(request.URL.Path, ".zst") {
+		contentType = "application/zstd"
+	}
+	response.Header().Set("Content-Type", contentType)
 	response.Header().Set("Content-Length", fmt.Sprint(path.NAR.Size))
 	if request.Method == http.MethodHead {
 		return

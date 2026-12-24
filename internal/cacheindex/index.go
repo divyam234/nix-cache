@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -90,21 +91,31 @@ func (document *Document) Validate(assetURLPrefix string) error {
 		if !ValidStoreHash(storeHash) {
 			return fmt.Errorf("invalid store hash %q", storeHash)
 		}
-		if !strings.Contains(path.NarInfo, "URL: nar/"+storeHash+".nar\n") {
-			return fmt.Errorf("narinfo URL mismatch for %s", storeHash)
+		fields := ParseNarInfo(path.NarInfo)
+		compression := fields["Compression"]
+		if !SupportedCompression(compression) {
+			return fmt.Errorf("unsupported compression %q for %s", compression, storeHash)
 		}
-		if !strings.Contains(path.NarInfo, "Compression: none\n") {
-			return fmt.Errorf("compressed NAR is not supported for %s", storeHash)
+		wantURL := ExpectedNARURL(storeHash, compression)
+		if fields["URL"] != wantURL {
+			return fmt.Errorf("narinfo URL mismatch for %s: got %q, want %q", storeHash, fields["URL"], wantURL)
 		}
-		if !strings.Contains(path.NarInfo, "Sig: "+keyName+":") {
+		if !HasSignatureFromKey(path.NarInfo, keyName) {
 			return fmt.Errorf("narinfo is not signed by %s for %s", keyName, storeHash)
 		}
 		if path.NAR.Size < 0 || len(path.NAR.Extents) == 0 {
 			return fmt.Errorf("invalid NAR metadata for %s", storeHash)
 		}
-		if !strings.Contains(path.NarInfo, fmt.Sprintf("FileSize: %d\n", path.NAR.Size)) ||
-			!strings.Contains(path.NarInfo, fmt.Sprintf("NarSize: %d\n", path.NAR.Size)) {
-			return fmt.Errorf("narinfo size mismatch for %s", storeHash)
+		fileSize, err := strconv.ParseInt(fields["FileSize"], 10, 64)
+		if err != nil || fileSize != path.NAR.Size {
+			return fmt.Errorf("narinfo FileSize mismatch for %s", storeHash)
+		}
+		narSize, err := strconv.ParseInt(fields["NarSize"], 10, 64)
+		if err != nil || narSize < 0 || (compression == "none" && narSize != path.NAR.Size) {
+			return fmt.Errorf("narinfo NarSize mismatch for %s", storeHash)
+		}
+		if path.NAR.FileHash != "" && fields["FileHash"] != "" && fields["FileHash"] != path.NAR.FileHash {
+			return fmt.Errorf("narinfo FileHash mismatch for %s", storeHash)
 		}
 		var total int64
 		for _, extent := range path.NAR.Extents {
@@ -193,4 +204,75 @@ func (document *Document) EqualContent(other *Document) bool {
 		}
 	}
 	return true
+}
+
+func SupportedCompression(compression string) bool {
+	return compression == "none" || compression == "zstd"
+}
+
+func ExpectedNARURL(storeHash, compression string) string {
+	if compression == "zstd" {
+		return "nar/" + storeHash + ".nar.zst"
+	}
+	return "nar/" + storeHash + ".nar"
+}
+
+func ParseNarInfo(text string) map[string]string {
+	fields := make(map[string]string)
+	for _, line := range strings.Split(text, "\n") {
+		if name, value, found := strings.Cut(line, ": "); found {
+			fields[name] = value
+		}
+	}
+	return fields
+}
+
+func EntryCompression(narInfo string) string {
+	return ParseNarInfo(narInfo)["Compression"]
+}
+
+func HasSignatureFromKey(narInfo, keyName string) bool {
+	prefix := "Sig: " + keyName + ":"
+	for _, line := range strings.Split(narInfo, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func ParseNarInfoReferences(narInfo string) []string {
+	value := strings.TrimSpace(ParseNarInfo(narInfo)["References"])
+	if value == "" {
+		return nil
+	}
+	return strings.Fields(value)
+}
+
+func RewriteNarInfoTransfer(narInfo, storeHash, compression, fileHash string, fileSize int64) (string, error) {
+	if !SupportedCompression(compression) {
+		return "", fmt.Errorf("unsupported compression %q", compression)
+	}
+	lines := strings.Split(strings.TrimSuffix(narInfo, "\n"), "\n")
+	var foundURL, foundCompression, foundFileHash, foundFileSize bool
+	for i, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "URL: "):
+			lines[i] = "URL: " + ExpectedNARURL(storeHash, compression)
+			foundURL = true
+		case strings.HasPrefix(line, "Compression: "):
+			lines[i] = "Compression: " + compression
+			foundCompression = true
+		case strings.HasPrefix(line, "FileHash: "):
+			lines[i] = "FileHash: " + fileHash
+			foundFileHash = true
+		case strings.HasPrefix(line, "FileSize: "):
+			lines[i] = fmt.Sprintf("FileSize: %d", fileSize)
+			foundFileSize = true
+		}
+	}
+	if !foundURL || !foundCompression || !foundFileHash || !foundFileSize {
+		return "", errors.New("narinfo is missing transfer fields")
+	}
+	return strings.Join(lines, "\n") + "\n", nil
 }

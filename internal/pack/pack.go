@@ -3,16 +3,20 @@ package pack
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"nixcache/internal/cacheindex"
@@ -41,6 +45,11 @@ type ExportOptions struct {
 	SigningKey     string
 	PreviousIndex  string
 	IndexName      string
+	Compression    string
+	ZstdLevel      int
+	Workers        int
+	Recompress     bool
+	ProxyURL       string
 	ChunkSize      int64
 	MinLiveRatio   float64
 	SmallChunkSize int64
@@ -51,6 +60,7 @@ type ExportStats struct {
 	Added           int
 	Reused          int
 	Compacted       int
+	Recompressed    int
 	CompactedChunks int
 }
 
@@ -68,16 +78,33 @@ type GCPlanOptions struct {
 	Prefix         string
 }
 
+type preparedNAR struct {
+	storeHash string
+	narInfo   string
+	fileHash  string
+	fileSize  int64
+	tempPath  string
+}
+
 type storeBackend struct {
-	sign   func(paths []string, signingKey string) error
-	query  func(paths []string) (map[string]pathInfo, error)
-	stream func(path string, expectedSize int64, writer *chunkWriter) ([]cacheindex.Extent, error)
+	hasLocal    func(path string) bool
+	sign        func(paths []string, signingKey string) error
+	query       func(paths []string) (map[string]pathInfo, error)
+	stream      func(path string, expectedSize int64, writer *chunkWriter) ([]cacheindex.Extent, error)
+	prepareZstd func(path, storeHash string, info pathInfo, level int, tempDir string) (preparedNAR, error)
+	httpClient  *http.Client
 }
 
 var defaultStoreBackend = storeBackend{
-	sign:   signPaths,
-	query:  queryPathInfo,
-	stream: streamNixNAR,
+	hasLocal: func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	},
+	sign:        signPaths,
+	query:       queryPathInfo,
+	stream:      streamNixNAR,
+	prepareZstd: prepareLocalZstdNAR,
+	httpClient:  &http.Client{Timeout: 10 * time.Minute},
 }
 
 type pathInfo struct {
@@ -217,9 +244,31 @@ func exportWithBackend(options ExportOptions, backend storeBackend) (ExportStats
 	if options.SmallChunkSize < 0 || options.MaxSmallChunks < 0 {
 		return stats, errors.New("compaction chunk thresholds must be non-negative")
 	}
+	if options.Compression == "" {
+		options.Compression = "none"
+	}
+	if !cacheindex.SupportedCompression(options.Compression) {
+		return stats, fmt.Errorf("unsupported compression %q", options.Compression)
+	}
+	if options.ZstdLevel <= 0 {
+		options.ZstdLevel = 3
+	}
+	if options.Workers <= 0 {
+		options.Workers = min(max(runtime.NumCPU(), 1), 8)
+	}
 	if options.IndexName == "" {
 		options.IndexName = "index.json"
 	}
+	if backend.hasLocal == nil {
+		backend.hasLocal = defaultStoreBackend.hasLocal
+	}
+	if backend.httpClient == nil {
+		backend.httpClient = defaultStoreBackend.httpClient
+	}
+	if backend.prepareZstd == nil {
+		backend.prepareZstd = defaultStoreBackend.prepareZstd
+	}
+
 	selectedPaths, err := readPathLines(options.PathsFile)
 	if err != nil {
 		return stats, err
@@ -278,7 +327,11 @@ func exportWithBackend(options ExportOptions, backend storeBackend) (ExportStats
 				if !queued[storeHash] {
 					toExport = append(toExport, path)
 					queued[storeHash] = true
-					stats.Compacted++
+					if options.Recompress && cacheindex.EntryCompression(entry.NarInfo) != options.Compression {
+						stats.Recompressed++
+					} else {
+						stats.Compacted++
+					}
 				}
 				continue
 			}
@@ -308,13 +361,44 @@ func exportWithBackend(options ExportOptions, backend storeBackend) (ExportStats
 	if len(toExport) == 0 {
 		return stats, writeDocument(filepath.Join(options.OutputDir, options.IndexName), document)
 	}
-	if err := backend.sign(toExport, options.SigningKey); err != nil {
-		return stats, err
+
+	var localPaths []string
+	localSet := make(map[string]bool, len(toExport))
+	for _, path := range toExport {
+		if backend.hasLocal(path) {
+			localPaths = append(localPaths, path)
+			localSet[path] = true
+			continue
+		}
+		storeHash := storeHashFromPath(path)
+		if _, inPrev := prevDoc.Paths[storeHash]; !inPrev || options.ProxyURL == "" {
+			return stats, fmt.Errorf("store path %s is not present locally and cannot be fetched from proxy", path)
+		}
 	}
-	metadata, err := backend.query(toExport)
-	if err != nil {
-		return stats, err
+
+	var metadata map[string]pathInfo
+	if len(localPaths) > 0 {
+		if err := backend.sign(localPaths, options.SigningKey); err != nil {
+			return stats, err
+		}
+		metadata, err = backend.query(localPaths)
+		if err != nil {
+			return stats, err
+		}
+		for _, path := range localPaths {
+			info, exists := metadata[path]
+			if !exists {
+				return stats, fmt.Errorf("nix path-info returned no metadata for %s", path)
+			}
+			if info.NarSize <= 0 || info.NarHash == "" {
+				return stats, fmt.Errorf("nix path-info returned invalid NAR metadata for %s", path)
+			}
+			if !hasSignature(info.Signatures, options.PublicKey) {
+				return stats, fmt.Errorf("%s is not signed by the configured cache key", path)
+			}
+		}
 	}
+
 	writer := &chunkWriter{
 		outputDir:    options.OutputDir,
 		prefix:       options.Prefix,
@@ -322,36 +406,359 @@ func exportWithBackend(options ExportOptions, backend storeBackend) (ExportStats
 		chunkSize:    options.ChunkSize,
 		assets:       document.Assets,
 	}
-	for _, path := range toExport {
-		storeHash := storeHashFromPath(path)
-		info, exists := metadata[path]
-		if !exists {
-			return stats, fmt.Errorf("nix path-info returned no metadata for %s", path)
+
+	if options.Compression == "none" && len(localPaths) == len(toExport) {
+		for _, path := range toExport {
+			storeHash := storeHashFromPath(path)
+			info := metadata[path]
+			extents, err := backend.stream(path, info.NarSize, writer)
+			if err != nil {
+				return stats, err
+			}
+			document.Paths[storeHash] = cacheindex.PathEntry{
+				NarInfo: makeNarInfo(path, storeHash, info, "none", info.NarHash, info.NarSize),
+				NAR: cacheindex.NAR{
+					Size:     info.NarSize,
+					FileHash: info.NarHash,
+					Extents:  extents,
+				},
+			}
 		}
-		if info.NarSize <= 0 || info.NarHash == "" {
-			return stats, fmt.Errorf("nix path-info returned invalid NAR metadata for %s", path)
-		}
-		if !hasSignature(info.Signatures, options.PublicKey) {
-			return stats, fmt.Errorf("%s is not signed by the configured cache key", path)
-		}
-		extents, err := backend.stream(path, info.NarSize, writer)
-		if err != nil {
+	} else {
+		if err := exportParallelPrepared(toExport, localSet, metadata, prevDoc, options, backend, writer, document); err != nil {
 			return stats, err
 		}
-		document.Paths[storeHash] = cacheindex.PathEntry{
-			NarInfo: makeNarInfo(path, storeHash, info),
-			NAR: cacheindex.NAR{
-				Size:     info.NarSize,
-				FileHash: info.NarHash,
-				Extents:  extents,
-			},
-		}
 	}
+
 	if err := writer.close(); err != nil {
 		return stats, err
 	}
 	document.PruneUnusedAssets()
 	return stats, writeDocument(filepath.Join(options.OutputDir, options.IndexName), document)
+}
+
+func exportParallelPrepared(
+	toExport []string,
+	localSet map[string]bool,
+	metadata map[string]pathInfo,
+	prevDoc *cacheindex.Document,
+	options ExportOptions,
+	backend storeBackend,
+	writer *chunkWriter,
+	document *cacheindex.Document,
+) error {
+	tempDir, err := os.MkdirTemp(options.OutputDir, ".export-tmp-*")
+	if err != nil {
+		return fmt.Errorf("create export temp dir: %w", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	type taskResult struct {
+		item preparedNAR
+		err  error
+	}
+
+	workers := max(options.Workers, 1)
+	sem := make(chan struct{}, workers)
+	slots := make([]chan taskResult, len(toExport))
+	for i := range slots {
+		slots[i] = make(chan taskResult, 1)
+	}
+
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	cancel := func() { stopOnce.Do(func() { close(stopCh) }) }
+
+	go func() {
+		for i, path := range toExport {
+			select {
+			case sem <- struct{}{}:
+			case <-stopCh:
+				return
+			}
+			wg.Add(1)
+			go func(idx int, p string) {
+				defer wg.Done()
+				storeHash := storeHashFromPath(p)
+				var item preparedNAR
+				var prepErr error
+				if localSet[p] {
+					info := metadata[p]
+					if options.Compression == "zstd" {
+						item, prepErr = backend.prepareZstd(p, storeHash, info, options.ZstdLevel, tempDir)
+					} else {
+						item, prepErr = prepareLocalRawNAR(p, storeHash, info, tempDir)
+					}
+				} else {
+					item, prepErr = prepareRemoteNAR(storeHash, prevDoc.Paths[storeHash], options, backend.httpClient, tempDir)
+				}
+				slots[idx] <- taskResult{item: item, err: prepErr}
+			}(i, path)
+		}
+	}()
+
+	var firstErr error
+	for i := range toExport {
+		res := <-slots[i]
+		if res.err != nil {
+			if res.item.tempPath != "" {
+				_ = os.Remove(res.item.tempPath)
+			}
+			<-sem
+			if firstErr == nil {
+				firstErr = res.err
+				cancel()
+			}
+			break
+		}
+		extents, addErr := writer.add(res.item.tempPath, res.item.fileSize)
+		_ = os.Remove(res.item.tempPath)
+		<-sem
+		if addErr != nil {
+			firstErr = addErr
+			cancel()
+			break
+		}
+		document.Paths[res.item.storeHash] = cacheindex.PathEntry{
+			NarInfo: res.item.narInfo,
+			NAR: cacheindex.NAR{
+				Size:     res.item.fileSize,
+				FileHash: res.item.fileHash,
+				Extents:  extents,
+			},
+		}
+	}
+	cancel()
+	wg.Wait()
+	return firstErr
+}
+
+type countReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func prepareLocalZstdNAR(path, storeHash string, info pathInfo, level int, tempDir string) (preparedNAR, error) {
+	tmpFile, err := os.CreateTemp(tempDir, storeHash+"-*.nar.zst")
+	if err != nil {
+		return preparedNAR{}, fmt.Errorf("create temp zstd file for %s: %w", path, err)
+	}
+	tempPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tempPath)
+	}
+
+	packCmd := exec.Command("nix", "nar", "pack", path)
+	packOut, err := packCmd.StdoutPipe()
+	if err != nil {
+		cleanup()
+		return preparedNAR{}, fmt.Errorf("open NAR stream for %s: %w", path, err)
+	}
+	var packStderr bytes.Buffer
+	packCmd.Stderr = &packStderr
+
+	counter := &countReader{r: packOut}
+	zstdCmd := exec.Command("zstd", "-q", fmt.Sprintf("-%d", level), "-c")
+	zstdCmd.Stdin = counter
+	zstdOut, err := zstdCmd.StdoutPipe()
+	if err != nil {
+		cleanup()
+		return preparedNAR{}, fmt.Errorf("open zstd stream for %s: %w", path, err)
+	}
+	var zstdStderr bytes.Buffer
+	zstdCmd.Stderr = &zstdStderr
+
+	if err := packCmd.Start(); err != nil {
+		cleanup()
+		return preparedNAR{}, fmt.Errorf("start nix nar pack for %s: %w", path, err)
+	}
+	if err := zstdCmd.Start(); err != nil {
+		_ = packCmd.Process.Kill()
+		_ = packCmd.Wait()
+		cleanup()
+		return preparedNAR{}, fmt.Errorf("start zstd for %s: %w", path, err)
+	}
+
+	fileHasher := sha256.New()
+	fileSize, copyErr := io.Copy(io.MultiWriter(tmpFile, fileHasher), zstdOut)
+	zstdWaitErr := zstdCmd.Wait()
+	packWaitErr := packCmd.Wait()
+	closeErr := tmpFile.Close()
+
+	if copyErr != nil {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("compress NAR for %s: %w", path, copyErr)
+	}
+	if packWaitErr != nil {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("export NAR for %s: %w: %s", path, packWaitErr, strings.TrimSpace(packStderr.String()))
+	}
+	if zstdWaitErr != nil {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("zstd compress for %s: %w: %s", path, zstdWaitErr, strings.TrimSpace(zstdStderr.String()))
+	}
+	if closeErr != nil {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("close temp zstd for %s: %w", path, closeErr)
+	}
+	if counter.n != info.NarSize {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("NAR size mismatch for %s: got %d, want %d", path, counter.n, info.NarSize)
+	}
+	fileHash := formatSHA256SRI(fileHasher.Sum(nil))
+	return preparedNAR{
+		storeHash: storeHash,
+		narInfo:   makeNarInfo(path, storeHash, info, "zstd", fileHash, fileSize),
+		fileHash:  fileHash,
+		fileSize:  fileSize,
+		tempPath:  tempPath,
+	}, nil
+}
+
+func prepareLocalRawNAR(path, storeHash string, info pathInfo, tempDir string) (preparedNAR, error) {
+	tmpFile, err := os.CreateTemp(tempDir, storeHash+"-*.nar")
+	if err != nil {
+		return preparedNAR{}, fmt.Errorf("create temp NAR file for %s: %w", path, err)
+	}
+	tempPath := tmpFile.Name()
+	packCmd := exec.Command("nix", "nar", "pack", path)
+	packCmd.Stdout = tmpFile
+	var stderr bytes.Buffer
+	packCmd.Stderr = &stderr
+	runErr := packCmd.Run()
+	closeErr := tmpFile.Close()
+	if runErr != nil {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("export NAR for %s: %w: %s", path, runErr, strings.TrimSpace(stderr.String()))
+	}
+	if closeErr != nil {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("close temp NAR for %s: %w", path, closeErr)
+	}
+	stat, err := os.Stat(tempPath)
+	if err != nil || stat.Size() != info.NarSize {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("NAR size mismatch for %s", path)
+	}
+	return preparedNAR{
+		storeHash: storeHash,
+		narInfo:   makeNarInfo(path, storeHash, info, "none", info.NarHash, info.NarSize),
+		fileHash:  info.NarHash,
+		fileSize:  info.NarSize,
+		tempPath:  tempPath,
+	}, nil
+}
+
+func prepareRemoteNAR(storeHash string, prevEntry cacheindex.PathEntry, options ExportOptions, client *http.Client, tempDir string) (preparedNAR, error) {
+	fields := cacheindex.ParseNarInfo(prevEntry.NarInfo)
+	prevComp := fields["Compression"]
+	prevURL := strings.TrimLeft(fields["URL"], "/")
+	if prevURL == "" {
+		return preparedNAR{}, fmt.Errorf("previous narinfo for %s has no URL", storeHash)
+	}
+	endpoint := strings.TrimRight(options.ProxyURL, "/") + "/" + prevURL
+	resp, err := client.Get(endpoint)
+	if err != nil {
+		return preparedNAR{}, fmt.Errorf("fetch %s from proxy: %w", storeHash, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return preparedNAR{}, fmt.Errorf("fetch %s from proxy: status %d", storeHash, resp.StatusCode)
+	}
+
+	tmpFile, err := os.CreateTemp(tempDir, storeHash+"-remote-*")
+	if err != nil {
+		return preparedNAR{}, fmt.Errorf("create temp file for %s: %w", storeHash, err)
+	}
+	tempPath := tmpFile.Name()
+
+	inHasher := sha256.New()
+	inCounter := &countReader{r: io.TeeReader(resp.Body, inHasher)}
+
+	var outSize int64
+	var outHash string
+	var copyErr error
+
+	switch {
+	case prevComp == options.Compression:
+		outSize, copyErr = io.Copy(tmpFile, inCounter)
+		outHash = formatSHA256SRI(inHasher.Sum(nil))
+	case prevComp == "none" && options.Compression == "zstd":
+		outSize, outHash, copyErr = transcodeThroughZstd(inCounter, tmpFile, "-q", fmt.Sprintf("-%d", options.ZstdLevel), "-c")
+	case prevComp == "zstd" && options.Compression == "none":
+		outSize, outHash, copyErr = transcodeThroughZstd(inCounter, tmpFile, "-d", "-q", "-c")
+	default:
+		_ = tmpFile.Close()
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("unsupported transcode %s -> %s for %s", prevComp, options.Compression, storeHash)
+	}
+
+	closeErr := tmpFile.Close()
+	if copyErr != nil {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("proxy export %s: %w", storeHash, copyErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("close temp file for %s: %w", storeHash, closeErr)
+	}
+	if inCounter.n != prevEntry.NAR.Size {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("proxy size mismatch for %s: got %d, want %d", storeHash, inCounter.n, prevEntry.NAR.Size)
+	}
+	actualInHash := formatSHA256SRI(inHasher.Sum(nil))
+	if prevEntry.NAR.FileHash != "" && actualInHash != prevEntry.NAR.FileHash {
+		_ = os.Remove(tempPath)
+		return preparedNAR{}, fmt.Errorf("proxy FileHash mismatch for %s: got %s, want %s", storeHash, actualInHash, prevEntry.NAR.FileHash)
+	}
+
+	narInfo := prevEntry.NarInfo
+	if prevComp != options.Compression {
+		narInfo, err = cacheindex.RewriteNarInfoTransfer(prevEntry.NarInfo, storeHash, options.Compression, outHash, outSize)
+		if err != nil {
+			_ = os.Remove(tempPath)
+			return preparedNAR{}, fmt.Errorf("rewrite narinfo for %s: %w", storeHash, err)
+		}
+	}
+	return preparedNAR{
+		storeHash: storeHash,
+		narInfo:   narInfo,
+		fileHash:  outHash,
+		fileSize:  outSize,
+		tempPath:  tempPath,
+	}, nil
+}
+
+func transcodeThroughZstd(src io.Reader, dst io.Writer, args ...string) (int64, string, error) {
+	cmd := exec.Command("zstd", args...)
+	cmd.Stdin = src
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, "", fmt.Errorf("open zstd pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, "", fmt.Errorf("start zstd: %w", err)
+	}
+	outHasher := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(dst, outHasher), stdout)
+	waitErr := cmd.Wait()
+	if copyErr != nil {
+		return n, "", copyErr
+	}
+	if waitErr != nil {
+		return n, "", fmt.Errorf("zstd %v: %w: %s", args, waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return n, formatSHA256SRI(outHasher.Sum(nil)), nil
 }
 
 func selectCompactionChunks(prevDoc *cacheindex.Document, closureHashes map[string]bool, options ExportOptions) map[string]bool {
@@ -361,12 +768,17 @@ func selectCompactionChunks(prevDoc *cacheindex.Document, closureHashes map[stri
 	}
 	liveBytes := make(map[string]int64)
 	totalPrevBytes := make(map[string]int64)
+	needsRecompress := make(map[string]bool)
 	for storeHash, entry := range prevDoc.Paths {
 		inClosure := closureHashes[storeHash]
+		mismatchComp := options.Recompress && cacheindex.EntryCompression(entry.NarInfo) != options.Compression
 		for _, extent := range entry.NAR.Extents {
 			totalPrevBytes[extent.Asset] += extent.Length
 			if inClosure {
 				liveBytes[extent.Asset] += extent.Length
+				if mismatchComp {
+					needsRecompress[extent.Asset] = true
+				}
 			}
 		}
 	}
@@ -378,6 +790,10 @@ func selectCompactionChunks(prevDoc *cacheindex.Document, closureHashes map[stri
 		}
 		owned := options.CompactPrefix == "" || strings.HasPrefix(assetName, options.CompactPrefix)
 		if owned {
+			if needsRecompress[assetName] {
+				compact[assetName] = true
+				continue
+			}
 			if options.MinLiveRatio > 0 && float64(live)/float64(asset.Size) < options.MinLiveRatio {
 				compact[assetName] = true
 				continue
@@ -388,7 +804,8 @@ func selectCompactionChunks(prevDoc *cacheindex.Document, closureHashes map[stri
 			continue
 		}
 		// Reclaim chunks created by another shard once no paths outside this closure reference them.
-		if options.MinLiveRatio > 0 && live == totalPrevBytes[assetName] && float64(live)/float64(asset.Size) < options.MinLiveRatio {
+		if live == totalPrevBytes[assetName] &&
+			(needsRecompress[assetName] || (options.MinLiveRatio > 0 && float64(live)/float64(asset.Size) < options.MinLiveRatio)) {
 			compact[assetName] = true
 		}
 	}
@@ -498,17 +915,17 @@ func hasSignature(signatures []string, publicKey string) bool {
 	return false
 }
 
-func makeNarInfo(path, storeHash string, info pathInfo) string {
+func makeNarInfo(path, storeHash string, info pathInfo, compression, fileHash string, fileSize int64) string {
 	references := make([]string, 0, len(info.References))
 	for _, reference := range info.References {
 		references = append(references, filepath.Base(reference))
 	}
 	lines := []string{
 		"StorePath: " + path,
-		"URL: nar/" + storeHash + ".nar",
-		"Compression: none",
-		"FileHash: " + info.NarHash,
-		fmt.Sprintf("FileSize: %d", info.NarSize),
+		"URL: " + cacheindex.ExpectedNARURL(storeHash, compression),
+		"Compression: " + compression,
+		"FileHash: " + fileHash,
+		fmt.Sprintf("FileSize: %d", fileSize),
 		"NarHash: " + info.NarHash,
 		fmt.Sprintf("NarSize: %d", info.NarSize),
 		"References: " + strings.Join(references, " "),
