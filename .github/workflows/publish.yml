@@ -29,6 +29,7 @@ env:
   RELEASE_TAG: cache-live
   CACHE_COMPRESSION: ${{ inputs.compression || 'none' }}
   CACHE_RECOMPRESS: ${{ inputs.recompress == true }}
+  GH_REPO: ${{ github.repository }}
   NIX_CONFIG: access-tokens = github.com=${{ github.token }}
 
 jobs:
@@ -175,6 +176,7 @@ jobs:
           latest_tag=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
           plan_args=()
           if [[ -n "$latest_tag" ]] && gh release download "$latest_tag" --pattern index.json --output "$RUNNER_TEMP/previous-cache/index.json"; then
+            echo "Loaded previous cache index from $latest_tag"
             plan_args+=(--previous-index "$RUNNER_TEMP/previous-cache/index.json")
           else
             rm -f "$RUNNER_TEMP/previous-cache/index.json"
