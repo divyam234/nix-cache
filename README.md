@@ -133,9 +133,9 @@ no need to copy the example automation from this README.
 
 ## How it works
 
-The workflow uses a two-tier setup: `magic-nix-cache-action` caches build-time
-intermediates in GitHub Actions Cache, while the public runtime cache is
-published incrementally to a rolling `cache-live` GitHub Release.
+The workflow publishes closures incrementally to a rolling `cache-live` GitHub
+Release while using the previous release's `index.json` via the local
+`nix-cache` proxy during CI builds.
 
 Each build reuses unchanged store paths from the previous `index.json`,
 excludes paths already present in `cache.nixos.org`, and signs and packs only

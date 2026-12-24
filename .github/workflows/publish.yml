@@ -96,10 +96,6 @@ jobs:
           path: dotfiles
           ref: ${{ github.event.client_payload.sha || 'main' }}
       - uses: DeterminateSystems/nix-installer-action@v23
-      - uses: DeterminateSystems/magic-nix-cache-action@v15
-        with:
-          use-gha-cache: true
-          use-flakehub: false
       - name: Set up swap
         run: |
           if ! sudo fallocate -l 16G /mnt/swapfile; then
