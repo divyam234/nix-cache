@@ -71,13 +71,6 @@ jobs:
               --title "Nix cache ($RELEASE_TAG)" \
               --notes "Rolling immutable NAR chunks updated incrementally."
           fi
-      - name: Cache Nix evaluation state
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/nix
-          key: nix-eval-x86_64-${{ hashFiles('dotfiles/flake.lock') }}
-          restore-keys: |
-            nix-eval-x86_64-
       - uses: DeterminateSystems/nix-installer-action@v23
       - name: Discover configurations, store paths, and runners
         id: matrix
@@ -197,14 +190,6 @@ jobs:
           repository: divyam234/dotfiles
           path: dotfiles
           ref: ${{ github.event.client_payload.sha || 'main' }}
-      - name: Cache Nix evaluation state
-        if: steps.plan.outputs.needs_build == 'true'
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/nix
-          key: nix-eval-${{ matrix.prefix }}-${{ hashFiles('dotfiles/flake.lock') }}
-          restore-keys: |
-            nix-eval-${{ matrix.prefix }}-
       - uses: DeterminateSystems/nix-installer-action@v23
         if: steps.plan.outputs.needs_build == 'true'
       - name: Set up swap
